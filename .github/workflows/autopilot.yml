@@ -1,0 +1,64 @@
+# Security Autopilot (watch-only). Checks every app listed in the APPS variable.
+# It cannot merge, deploy or take an app offline. Setup: see README.md.
+name: Security Autopilot
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: security-autopilot
+  cancel-in-progress: false
+
+jobs:
+  apps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      apps: ${{ steps.apps.outputs.apps }}
+    steps:
+      - id: apps
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          APPS: ${{ vars.APPS }}
+        run: |
+          set -euo pipefail
+          stop() { echo "::error::$1"; exit 1; }
+          # Reports and logs say which of your apps are vulnerable.
+          [ "$(gh api "repos/$REPO" --jq .private)" = true ] ||
+            stop "This repo is public, so reports would be too. Run the watcher from a private copy."
+          [ -n "$APPS" ] || stop "The APPS variable is not set. See README.md."
+          apps=$(jq -ce '
+            if type == "array" and length > 0 and all(.[];
+              type == "object"
+              and (.repo | type == "string" and test("^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$"))
+              and (.test | type == "string" and length > 0)
+              and ((.severity // "critical") | IN("critical", "high")))
+            then map({ repo, test, severity: (.severity // "critical") })
+            else error("invalid") end' <<< "$APPS") ||
+            stop "APPS must be a JSON list. Each app needs a repo (owner/name) and a test command. See README.md."
+          echo "apps=$apps" >> "$GITHUB_OUTPUT"
+
+  watch:
+    needs: apps
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.apps.outputs.apps) }}
+    name: ${{ matrix.app.repo }}
+    uses: ./.github/workflows/watch-app.yml
+    permissions:
+      issues: write
+    with:
+      repo: ${{ matrix.app.repo }}
+      test: ${{ matrix.app.test }}
+      severity: ${{ matrix.app.severity }}
+    secrets:
+      WATCH_TOKEN: ${{ secrets.WATCH_TOKEN }}

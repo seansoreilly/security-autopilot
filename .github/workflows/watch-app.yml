@@ -1,0 +1,257 @@
+# Watches one app. Called by autopilot.yml for each app in the list.
+name: Watch one app
+
+on:
+  workflow_call:
+    inputs:
+      repo:
+        type: string
+        required: true
+      test:
+        type: string
+        required: true
+      severity:
+        type: string
+        required: true
+    secrets:
+      WATCH_TOKEN:
+        required: true
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      action: ${{ steps.check.outputs.action }}
+      reason: ${{ steps.check.outputs.reason }}
+      alerts: ${{ steps.check.outputs.alerts }}
+      pr: ${{ steps.check.outputs.pr }}
+      base_sha: ${{ steps.check.outputs.base_sha }}
+      merge_sha: ${{ steps.check.outputs.merge_sha }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ secrets.WATCH_TOKEN }}
+          REPO: ${{ inputs.repo }}
+          SEVERITY: ${{ inputs.severity }}
+        run: |
+          set -euo pipefail
+          out() { echo "$1=$2" >> "$GITHUB_OUTPUT"; }
+          finish() { out action "$1"; out reason "$2"; echo "$1: $2"; exit 0; }
+
+          # The query below can come back empty when alerts are off. This call
+          # fails instead, so "can't see" is never reported as "all clear".
+          gh api "repos/$REPO/dependabot/alerts?per_page=1" > /dev/null ||
+            finish notify "Dependabot alerts could not be read. They may be off, or WATCH_TOKEN may lack access"
+
+          # Any API failure stops the run here. It never counts as "no fix".
+          pages=$(gh api graphql --paginate -F owner="${REPO%/*}" -F name="${REPO#*/}" -f query='
+            query($owner: String!, $name: String!, $endCursor: String) {
+              repository(owner: $owner, name: $name) {
+                vulnerabilityAlerts(first: 100, after: $endCursor, states: OPEN) {
+                  pageInfo { hasNextPage endCursor }
+                  nodes {
+                    number
+                    dependencyScope
+                    securityVulnerability {
+                      severity
+                      package { name ecosystem }
+                      firstPatchedVersion { identifier }
+                    }
+                    dependabotUpdate {
+                      error { title }
+                      pullRequest { number state }
+                    }
+                  }
+                }
+              }
+            }')
+
+          plan=$(jq -s --arg min "$SEVERITY" '
+            [ .[].data.repository.vulnerabilityAlerts.nodes[]
+              | select(.securityVulnerability.severity == "CRITICAL"
+                  or ($min == "high" and .securityVulnerability.severity == "HIGH"))
+              | select(.dependencyScope != "DEVELOPMENT")
+              | .securityVulnerability as $v | .dependabotUpdate as $u
+              | { name: "\($v.package.name) (alert \(.number))", pr: $u.pullRequest.number }
+                + if $v.package.ecosystem == "ACTIONS" then
+                    { action: "notify", why: "is a GitHub Action, so it needs a manual update" }
+                  elif $v.firstPatchedVersion == null then
+                    { action: "offline", why: "has no fixed version" }
+                  elif $u.pullRequest.state == "OPEN" then
+                    { action: "test", why: "has a fix PR" }
+                  elif $u.pullRequest.state == "MERGED" then
+                    { action: "notify", why: "has a merged fix, but the alert is still open" }
+                  elif $u.pullRequest.state == "CLOSED" then
+                    { action: "notify", why: "had its fix PR closed without merging" }
+                  elif $u.error != null then
+                    { action: "offline", why: "could not be updated by Dependabot" }
+                  else
+                    { action: "notify", why: "is waiting for a Dependabot fix PR" }
+                  end
+            ] as $all
+            | (first(("offline", "test", "notify") as $a | $all[] | select(.action == $a))
+               // { action: "none", name: "", why: "No alerts to act on" })
+              + { alerts: ([$all[].name] | join(", ")) }' <<< "$pages")
+
+          out alerts "$(jq -r .alerts <<< "$plan")"
+          action=$(jq -r .action <<< "$plan")
+          reason=$(jq -r '"\(.name) \(.why)" | ltrimstr(" ")' <<< "$plan")
+          [ "$action" = test ] || finish "$action" "$reason"
+
+          pr=$(jq -r .pr <<< "$plan")
+          # GitHub works out mergeability on request, so the first answer is often null.
+          for _ in 1 2 3 4 5 6; do
+            info=$(gh api "repos/$REPO/pulls/$pr")
+            [ "$(jq -r .mergeable <<< "$info")" = null ] || break
+            sleep 5
+          done
+          jq -e '.user.login == "dependabot[bot]"
+            and .head.repo.full_name == .base.repo.full_name
+            and .base.ref == .base.repo.default_branch' <<< "$info" > /dev/null ||
+            finish notify "$REPO#$pr is not a Dependabot PR into the default branch"
+          [ "$(jq -r .mergeable <<< "$info")" = true ] ||
+            finish notify "$REPO#$pr cannot be merged cleanly yet"
+
+          merge_sha=$(jq -r .merge_commit_sha <<< "$info")
+          # The exact default-branch commit that GitHub's test merge was built on.
+          base_sha=$(gh api "repos/$REPO/commits/$merge_sha" --jq '.parents[0].sha')
+          out pr "$pr"
+          out merge_sha "$merge_sha"
+          out base_sha "$base_sha"
+          finish test "$reason: $REPO#$pr"
+
+  # Downloads the code, so the job that runs it never holds WATCH_TOKEN.
+  fetch:
+    needs: check
+    if: needs.check.outputs.action == 'test'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - id: fetch
+        env:
+          WATCH_TOKEN: ${{ secrets.WATCH_TOKEN }}
+          URL: ${{ github.server_url }}/${{ inputs.repo }}
+          BASE_SHA: ${{ needs.check.outputs.base_sha }}
+          MERGE_SHA: ${{ needs.check.outputs.merge_sha }}
+        run: |
+          set -euo pipefail
+          # Passed through the environment, so it is never written to .git/config.
+          auth=$(printf 'x-access-token:%s' "$WATCH_TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="Authorization: Basic $auth"
+          get() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth 1 "$URL" "$2"
+            git -C "$1" checkout -q FETCH_HEAD
+          }
+          get before "$BASE_SHA"
+          get after "$MERGE_SHA"
+          tar czf code.tgz before after
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: code-${{ needs.check.outputs.merge_sha }}
+          path: code.tgz
+          retention-days: 1
+
+  # Runs third-party code, so it gets no secrets and a token with no access.
+  test:
+    needs: fetch
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    outputs:
+      before: ${{ steps.before.outcome }}
+      after: ${{ steps.after.outcome }}
+    env:
+      TEST_COMMAND: ${{ inputs.test }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.fetch.outputs.artifact }}
+          path: download
+      - run: tar xzf "$(find download -name code.tgz)"
+      - id: before
+        name: Tests before the fix
+        continue-on-error: true
+        timeout-minutes: 40
+        working-directory: before
+        # One retry, so a network blip or flaky test is not treated as a failure.
+        run: bash -c "$TEST_COMMAND" || bash -c "$TEST_COMMAND"
+      - id: after
+        name: Tests after the fix
+        if: steps.before.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 40
+        working-directory: after
+        run: bash -c "$TEST_COMMAND" || bash -c "$TEST_COMMAND"
+
+  report:
+    needs: [check, test]
+    if: "!cancelled()"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - id: report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          APP: ${{ inputs.repo }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ACTION: ${{ needs.check.outputs.action }}
+          REASON: ${{ needs.check.outputs.reason }}
+          ALERTS: ${{ needs.check.outputs.alerts }}
+          PR: ${{ needs.check.outputs.pr }}
+          BEFORE: ${{ needs.test.outputs.before }}
+          AFTER: ${{ needs.test.outputs.after }}
+        run: |
+          set -euo pipefail
+          case "$ACTION" in
+            none) message="" ;;
+            notify) message="Needs a look: $REASON." ;;
+            offline) message="Recommend taking the app offline: $REASON." ;;
+            test)
+              case "$BEFORE/$AFTER" in
+                success/success) message="Recommend merging $APP#$PR: the tests pass with the fix." ;;
+                success/failure) message="Recommend taking the app offline: the tests fail with the fix in $APP#$PR." ;;
+                failure/*) message="Needs a look: the tests already fail without the fix in $APP#$PR." ;;
+                *) message="Needs a look: the tests for $APP#$PR did not finish." ;;
+              esac ;;
+            *) message="Needs a look: the alert check itself failed." ;;
+          esac
+
+          # Each app reuses one issue. Its body holds the latest message, so you
+          # only get a new notification when something changes.
+          title="Security Autopilot: $APP"
+          issue=$(gh api --paginate "repos/$REPO/issues?state=open&creator=github-actions%5Bbot%5D&per_page=100" |
+            jq -s --arg t "$title" '[.[][] | select(.title == $t)][0] // empty')
+          number=$(jq -r '.number // empty' <<< "$issue")
+
+          if [ -z "$message" ]; then
+            echo "$APP: no alerts to act on." | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ -n "$number" ]; then
+              gh api "repos/$REPO/issues/$number/comments" -f body="No alerts to act on remain." > /dev/null
+              gh api -X PATCH "repos/$REPO/issues/$number" -f state=closed > /dev/null
+            fi
+            exit 0
+          fi
+
+          body="$message"$'\n\n'"Watch-only: nothing was merged, deployed or taken offline."
+          [ -z "$ALERTS" ] || body="$body"$'\n\n'"Alerts: $ALERTS"
+          echo "$body" | tee -a "$GITHUB_STEP_SUMMARY"
+          if [ -z "$number" ]; then
+            gh api "repos/$REPO/issues" -f title="$title" -f body="$body" > /dev/null
+          elif [ "$(jq -r '.body // ""' <<< "$issue")" != "$body" ]; then
+            gh api -X PATCH "repos/$REPO/issues/$number" -f body="$body" > /dev/null
+            gh api "repos/$REPO/issues/$number/comments" -f body="$body"$'\n\n'"[Run log]($RUN_URL)" > /dev/null
+          fi
